@@ -9,6 +9,7 @@ from app.analytics.memory_objects import (
     IMPORTANCE_WEIGHTS,
     PriorMemoryObject,
     RecallMessage,
+    build_topic_label,
     decay_factor,
     detect_contradictions,
     effective_importance,
@@ -16,11 +17,14 @@ from app.analytics.memory_objects import (
     find_duplicate,
     has_crisis_language,
     jaccard,
+    message_tone,
     score_confidence,
     score_importance,
     score_recurrence,
     segment_window,
+    topic_tokens,
 )
+from app.analytics.tokenize import japanese_analysis_available
 
 
 def _msg(id_: int, role: str, text: str, day: int = 1) -> RecallMessage:
@@ -205,3 +209,140 @@ def test_jaccard_handles_empty_sets():
     assert jaccard(set(), {"a"}) == 0.0
     assert jaccard({"a"}, set()) == 0.0
     assert jaccard({"a", "b"}, {"b", "c"}) == 1 / 3
+
+
+# ---------------------------------------------------------------------------
+# Japanese (#476)
+#
+# Everything above this line is in English, which is how a metric built on set
+# membership could read ~0 for every Japanese participant for months without a
+# red test: `tokenize()` split on whitespace, Japanese has none, so a sentence
+# arrived as one token and matched nothing. The tests below are the Japanese
+# half, and they go through `topic_tokens()` rather than hand-built token sets
+# — the Jaccard tests above build their sets literally, which is the other
+# reason the tokeniser's behaviour was never under test.
+# ---------------------------------------------------------------------------
+
+requires_dictionary = pytest.mark.skipif(
+    not japanese_analysis_available(),
+    reason="fugashi/unidic-lite not installed",
+)
+
+
+@requires_dictionary
+@pytest.mark.parametrize(
+    ("text", "dominant"),
+    [
+        ("今日は孤独で悲しい気持ちになった", "negative"),
+        ("最近不安でつらい", "negative"),
+        ("ずっと疲れててしんどい", "negative"),
+        ("友達に相談したら安心した", "protective"),
+        ("よく眠れて安心した", "protective"),
+        ("今日は数学の授業があった", "neutral"),
+    ],
+)
+def test_emotional_tone_reads_japanese(text, dominant):
+    assert emotional_tone(text)["dominant"] == dominant
+
+
+@requires_dictionary
+def test_tone_terms_match_an_inflected_form_not_just_the_citation_form():
+    """疲れ is listed; 疲れてる is what a student writes.
+
+    UniDic gives the second one the lemma 疲れる and the surface 疲れ, and
+    `count_matches` matches either — which is the whole reason the shared
+    tokeniser keeps both forms.
+    """
+    assert message_tone("疲れてる")["negative"] >= 1
+    assert message_tone("つらかった")["negative"] >= 1
+
+
+@requires_dictionary
+def test_tone_intensity_is_not_structurally_zero_for_japanese():
+    """The heaviest importance component, 0.35, read 0 for every Japanese text."""
+    _, breakdown = score_importance([_msg(1, "user", "最近ずっと不安でつらい")])
+    assert breakdown["components"]["tone_intensity"] > 0.0
+
+
+@requires_dictionary
+def test_specificity_does_not_peg_at_one_for_a_japanese_sentence():
+    """One sentence used to be one token, so distinct/total was always 1.0."""
+    _, breakdown = score_importance([_msg(1, "user", "友達に相談したら安心した")])
+    assert breakdown["components"]["specificity"] < 1.0
+
+
+@requires_dictionary
+def test_score_recurrence_sees_the_same_japanese_topic_on_two_days():
+    """28 days of the same worry used to produce a recurrence count of 0."""
+    monday = set(topic_tokens("テスト勉強が不安で眠れない"))
+    tuesday = set(topic_tokens("今日もテスト勉強のことが不安だ"))
+    prior = PriorMemoryObject(id=1, topic_tokens=monday, embedding=[], created_at=datetime(2026, 6, 1))
+
+    score, count, matched_ids = score_recurrence(tuesday, None, [prior])
+    assert count == 1
+    assert matched_ids == [1]
+    assert score > 0.0
+
+
+@requires_dictionary
+def test_build_topic_label_is_terms_not_the_whole_sentence():
+    """`MemoryObjectCard.tsx` prints this. It used to print the diary line."""
+    text = "今日は孤独で悲しい気持ちになった"
+    label = build_topic_label([_msg(1, "user", text)])
+
+    assert label != text
+    assert "孤独" in label
+    terms = [term.strip() for term in label.split(",")]
+    assert len(terms) <= 3
+    assert all(len(term) < len(text) for term in terms)
+
+
+@requires_dictionary
+def test_build_topic_label_drops_light_verbs():
+    """為る / 成る are grammar. A heading reading 「為る, 友達, 相談」 is not a topic."""
+    label = build_topic_label([_msg(1, "user", "友達に相談したら安心した")])
+    assert "為る" not in label
+    assert "成る" not in label
+
+
+@requires_dictionary
+def test_topic_tokens_strip_unidic_lemma_disambiguators():
+    """テスト has the lemma テスト-test and 私 has 私-代名詞 — neither is a word."""
+    assert "テスト" in topic_tokens("テストが不安")
+    assert not any("-" in token for token in topic_tokens("私はテストが不安"))
+
+
+@requires_dictionary
+def test_build_topic_label_ranks_by_frequency_and_is_stable():
+    """The old label was a set, so every count was 1 and the order was the
+    set's iteration order — which varies between processes under randomised
+    string hashing. Occurrences make the ranking real and the tie-break
+    (first appearance) deterministic."""
+    segment = [_msg(1, "user", "部活のことばかり考える。部活がしんどい。部活のあと眠れない")]
+    assert build_topic_label(segment, max_terms=1) == "部活"
+    assert build_topic_label(segment) == build_topic_label(segment)
+
+
+def test_english_tokenisation_is_unchanged_by_the_japanese_fix():
+    """#476 adds Japanese; it does not replace the English path.
+
+    Short ASCII runs stayed out of the token stream (the old `len(part) >= 3`
+    floor), so "me" must still not reach a topic heading.
+    """
+    assert emotional_tone("I feel anxious and scared and stuck")["dominant"] == "negative"
+    assert "me" not in topic_tokens("friend helped me today")
+    assert set(topic_tokens("friend helped me today")) == {"friend", "helped", "today"}
+
+
+def test_importance_breakdown_records_a_degraded_tokeniser():
+    """`tokenize.py` asks callers to record the degradation with the metrics.
+
+    Without the dictionary every count here silently under-reads again, so the
+    stored row has to say which of the two runs produced it.
+    """
+    _, breakdown = score_importance([_msg(1, "user", "最近ずっと不安でつらい")])
+    assert breakdown["japanese_analysis_available"] == japanese_analysis_available()
+    assert breakdown["contains_japanese"] is True
+
+    _, english = score_importance([_msg(1, "user", "I feel anxious")])
+    assert english["contains_japanese"] is False

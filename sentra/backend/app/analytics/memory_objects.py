@@ -31,8 +31,26 @@ from typing import Any, Dict, List, Optional, Sequence, Set, Tuple
 
 from ..clock import utcnow
 from ..services.safety import fold_writing, spellings
+from .tokenize import (
+    Token,
+    analyze,
+    contains_japanese,
+    count_matches,
+    japanese_analysis_available,
+)
 
-MEMORY_OBJECT_VERSION = "conversation-memory-object-v1"
+#: Bumped to v2 by #476. Every score below is computed from a token stream, and
+#: this change is what a token is: rows written before it and rows written after
+#: it are not comparable, so they must not be readable as the same measurement.
+#: The rows themselves are deliberately *not* recomputed here — that is #452's
+#: job (nothing re-scores stored rows when a detector version moves), and doing
+#: it inside this change would mix a tokeniser fix with a backfill.
+#:
+#: One caveat for whoever reads the column: a v1 row is either "backend, old
+#: tokeniser" or "written by the browser mirror", which sets no version and
+#: takes the migration default. That ambiguity predates this change and belongs
+#: to #517 (the browser should not be writing these rows at all).
+MEMORY_OBJECT_VERSION = "conversation-memory-object-v2"
 
 # ── thresholds ───────────────────────────────────────────────────────────────
 SEGMENT_TOPIC_JACCARD_THRESHOLD = 0.25   # below this, a new turn starts a new segment
@@ -55,10 +73,32 @@ TOPIC_STOPWORDS = {
     "from", "have", "how", "into", "just", "like", "maybe", "more", "not", "please", "that", "the",
     "then", "there", "this", "what", "when", "with", "would", "your", "you", "yourself", "です", "ます",
     "した", "して", "こと", "それ", "これ", "ある", "いる", "ない", "よう", "から", "ですか",
+    # The same words, in the forms UniDic actually returns (#476). The entries
+    # above were written for a whitespace split, so they are surfaces: した,
+    # して, こと, それ, これ, ある, いる, よう. Once a morphological analyser is
+    # doing the splitting, those words arrive as their dictionary forms — し →
+    # 為る, こと → 事, ある → 有る — and the list stops matching them. Without
+    # this block a student's topic heading reads 「為る, 友達, 相談」.
+    #
+    # 成る / 来る / 良い are the same case one step on: 「〜になった」「〜してきた」
+    # 「よくなった」 are grammar, not topic. They are listed here rather than
+    # filtered by part of speech because `tokenize.Token` carries no POS, and
+    # widening its interface for one caller is a larger change than naming
+    # three light verbs. No word is excluded here that the whitespace-era list
+    # was not already trying to exclude.
+    "為る", "成る", "来る", "言う", "有る", "居る", "事", "様", "其れ", "此れ", "良い",
 }
 NEGATIVE_TONE_TERMS = {
     "anxious", "anxiety", "bad", "deadline", "fear", "hard", "hopeless", "lonely", "panic", "sad",
     "scared", "stress", "stuck", "tired", "worried", "不安", "怖い", "悲しい", "孤独", "疲れ", "つらい",
+    # 辛い is つらい's dictionary form, and the only entry in either vocabulary
+    # whose lemma is spelled differently from the surface listed here (#476).
+    # Without it 「つらかった」 matches nothing: UniDic returns surface つらかっ,
+    # lemma 辛い, and neither is つらい. Every other term above matches on its
+    # surface through an inflection — 疲れた gives 疲れ, 助けてほしい gives 助け.
+    # It is the same word, not a new one; 辛い also reads karai, which this
+    # accepts for the same reason the list already accepts "hard" and "bad".
+    "辛い",
 }
 PROTECTIVE_TONE_TERMS = {
     "better", "calm", "friend", "help", "helped", "plan", "safe", "sleep", "support", "walk",
@@ -107,30 +147,93 @@ class PriorMemoryObject:
 
 
 # ── text helpers ──────────────────────────────────────────────────────────────
-def _normalize_text(value: Any) -> str:
-    text = str(value or "").lower()
-    text = re.sub(r"[^a-z0-9_\-\sぁ-んァ-ン一-龥]", " ", text)
-    return re.sub(r"\s+", " ", text).strip()
+# `app.analytics.tokenize` says it is "the one place that decides what a token
+# is". This module used to disagree with it, with a local whitespace split
+# (#476). Japanese puts no spaces between words, so every Japanese sentence
+# arrived here as a single token, intersected NEGATIVE_TONE_TERMS /
+# PROTECTIVE_TONE_TERMS at 0, and left `tone_intensity` — the heaviest
+# component of the importance score at 0.35 — structurally zero for the
+# population this pilot is for. #68 moved `cognitive_probe.py` and `scoring.py`
+# onto the shared tokeniser and stopped there; this is the rest of that move.
+#
+# Two properties of the shared module are load-bearing here, and both are
+# changes in behaviour rather than a like-for-like swap:
+#
+# - **Positions, not a set.** `tokens()` returns one entry per occurrence, so a
+#   repeated word counts twice. `tone_intensity` and `specificity` are
+#   densities over that count, and the old set made the denominator the number
+#   of *distinct* words. That is what pinned `specificity` at exactly 1.0 for
+#   every Japanese sentence: one token in, one distinct token out.
+# - **Surface or lemma.** `count_matches` matches either form, which a
+#   hand-written vocabulary needs. UniDic gives 「つらい」 the lemma 辛い and
+#   「疲れてる」 the lemma 疲れる, while the vocabulary above lists つらい and
+#   疲れ — the spellings a person would write. Comparing canonical forms alone
+#   would match neither.
+
+#: UniDic disambiguates some lemmas with a suffix — テスト has the lemma
+#: テスト-test and 私 has 私-代名詞 (`tokenize.py` names both). `Token.canonical`
+#: hands that through, which is harmless where the forms are only compared
+#: against a vocabulary, but not here: this module's canonical form is shown to
+#: the student as a topic heading and compared across days for recurrence.
+#: Stripped locally rather than in `tokenize.py`, because `canonical` is also
+#: what `benchmark_retrieval.py` ranks on, and that benchmark cannot currently
+#: measure a change to its own inputs (#560, #561).
+_LEMMA_DISAMBIGUATOR = re.compile(r"-.+$")
 
 
-def tokenize(value: Any) -> Set[str]:
-    normalized = _normalize_text(value)
-    return {
-        part
-        for part in normalized.replace("_", " ").replace("-", " ").split()
-        if len(part) >= 3 or re.search(r"[ぁ-んァ-ン一-龥]", part)
-    }
+def _canonical(token: Token) -> str:
+    """One form per word, without UniDic's disambiguating suffix."""
+    base = _LEMMA_DISAMBIGUATOR.sub("", token.lemma) if token.lemma else ""
+    return base or token.surface
+
+
+def _is_content(word: str) -> bool:
+    """The length floor the whitespace version applied, kept for ASCII.
+
+    The old `tokenize()` dropped ASCII runs shorter than three characters and
+    kept every Japanese one. That rule is what stopped "me", "it" and "ok" from
+    reaching a topic heading, and the acceptance criteria for #476 are to add
+    Japanese without changing English, so it stays exactly as it was.
+    """
+    return len(word) >= 3 or contains_japanese(word)
+
+
+def content_tokens(value: Any) -> List[str]:
+    """Content words, one entry per occurrence, in text order."""
+    return [
+        word
+        for word in (_canonical(token) for token in analyze(str(value or "")))
+        if _is_content(word)
+    ]
 
 
 def topic_tokens(text: str) -> List[str]:
-    return [token for token in tokenize(text) if token not in TOPIC_STOPWORDS and not token.isdigit()]
+    """`content_tokens` minus conversational filler. One entry per occurrence.
+
+    A word is filler when *either* of its forms is in `TOPIC_STOPWORDS` — the
+    same surface-or-lemma rule `count_matches` applies to the tone vocabularies,
+    so the module has one matching rule rather than two.
+
+    Callers that need set semantics wrap this in `set(...)`, and all of them do.
+    Keeping the occurrences is what lets `build_topic_label` rank by frequency
+    instead of by whatever order a set happened to iterate in.
+    """
+    out: List[str] = []
+    for token in analyze(str(text or "")):
+        word = _canonical(token)
+        if not _is_content(word) or word.isdigit():
+            continue
+        if word in TOPIC_STOPWORDS or any(form in TOPIC_STOPWORDS for form in token.forms):
+            continue
+        out.append(word)
+    return out
 
 
 def message_tone(text: str) -> Dict[str, int]:
-    tokens = tokenize(text)
+    analyzed = analyze(str(text or ""))
     return {
-        "negative": len(tokens.intersection(NEGATIVE_TONE_TERMS)),
-        "protective": len(tokens.intersection(PROTECTIVE_TONE_TERMS)),
+        "negative": count_matches(analyzed, NEGATIVE_TONE_TERMS),
+        "protective": count_matches(analyzed, PROTECTIVE_TONE_TERMS),
     }
 
 
@@ -204,6 +307,16 @@ def segment_window(
 
 
 def build_topic_label(segment: Sequence[RecallMessage], max_terms: int = 3) -> str:
+    """The segment's most frequent content words. Shown to the student.
+
+    This is what `MemoryObjectCard.tsx` prints as the heading. Before #476 the
+    Japanese heading was the whole sentence, because the whole sentence was one
+    token; the English heading was up to three words in an arbitrary order,
+    because `topic_tokens` returned a set, every count was 1, and
+    `Counter.most_common` fell back to the set's iteration order — which varies
+    between processes under Python's randomised string hashing. Counting
+    occurrences makes the ranking real and the tie-break (text order) stable.
+    """
     combined = " ".join(message.text for message in segment)
     counts = Counter(topic_tokens(combined))
     top_terms = [term for term, _ in counts.most_common(max_terms)]
@@ -225,10 +338,18 @@ def score_importance(segment: Sequence[RecallMessage]) -> Tuple[float, Dict[str,
     traceable to *why* — no blended/opaque number.
     """
     combined_text = " ".join(message.text for message in segment)
-    tokens = tokenize(combined_text)
-    tone = message_tone(combined_text)
+    # Analysed once and reused: `message_tone` and the token count are the same
+    # pass over the same text, and the tagger is the expensive part.
+    analyzed = analyze(combined_text)
+    # The same length floor `content_tokens` applies, so the density
+    # denominator counts what it counted before for English.
+    token_count = sum(1 for token in analyzed if _is_content(_canonical(token)))
+    tone = {
+        "negative": count_matches(analyzed, NEGATIVE_TONE_TERMS),
+        "protective": count_matches(analyzed, PROTECTIVE_TONE_TERMS),
+    }
     tone_hits = tone["negative"] + tone["protective"]
-    tone_intensity = min(1.0, (tone_hits / max(1, len(tokens))) * 5.0)
+    tone_intensity = min(1.0, (tone_hits / max(1, token_count)) * 5.0)
 
     has_open_loop = 1.0 if any(
         message.role == "user" and ("?" in message.text or "？" in message.text)
@@ -236,7 +357,7 @@ def score_importance(segment: Sequence[RecallMessage]) -> Tuple[float, Dict[str,
     ) else 0.0
 
     topic_toks = topic_tokens(combined_text)
-    specificity = (len(set(topic_toks)) / len(tokens)) if tokens else 0.0
+    specificity = (len(set(topic_toks)) / token_count) if token_count else 0.0
     crisis_flag = 1.0 if any(has_crisis_language(message.text) for message in segment) else 0.0
 
     components = {
@@ -246,7 +367,18 @@ def score_importance(segment: Sequence[RecallMessage]) -> Tuple[float, Dict[str,
         "crisis_or_safety_flag": crisis_flag,
     }
     score = sum(IMPORTANCE_WEIGHTS[key] * value for key, value in components.items())
-    breakdown = {"components": components, "weights": dict(IMPORTANCE_WEIGHTS)}
+    breakdown = {
+        "components": components,
+        "weights": dict(IMPORTANCE_WEIGHTS),
+        # `tokenize.py` asks callers to "record the degradation alongside the
+        # metrics": without fugashi/unidic-lite, Japanese falls back to the
+        # whitespace split this change exists to remove, and every count here
+        # silently under-reads again. Stored with the score rather than only
+        # logged, so a degraded run is visible in the row — the same thing
+        # `cognitive_probe.py` puts in its feature dict.
+        "japanese_analysis_available": japanese_analysis_available(),
+        "contains_japanese": contains_japanese(combined_text),
+    }
     return round(min(1.0, score), 4), breakdown
 
 

@@ -4,6 +4,7 @@ from datetime import date, datetime
 from typing import Any, Dict, List, Optional
 
 from sqlmodel import Column, Field, JSON, SQLModel
+from ..analytics.memory_objects import MEMORY_OBJECT_VERSION
 from ..clock import utcnow
 
 
@@ -347,4 +348,8 @@ class ConversationMemoryObject(SQLModel, table=True):
     superseded_by_id: Optional[int] = Field(default=None, foreign_key="conversationmemoryobject.id", index=True)
     contradiction_status: str = Field(default="none", index=True)
     contradiction_detail_json: Dict[str, Any] = Field(default_factory=dict, sa_column=Column(JSON))
-    pipeline_version: str = "conversation-memory-object-v1"
+    # The constant, not a literal (#476). The writer always passes this field
+    # explicitly, so the default is only reached if a future caller forgets —
+    # and a default that said "v1" while the scorer was v2 would mislabel
+    # exactly the row nobody was watching.
+    pipeline_version: str = MEMORY_OBJECT_VERSION

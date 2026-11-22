@@ -28,11 +28,8 @@ from ..analytics.graph_index import (
 )
 from ..analytics.memory_objects import (
     MEMORY_OBJECT_VERSION,
-    NEGATIVE_TONE_TERMS,
     PriorMemoryObject,
-    PROTECTIVE_TONE_TERMS,
     RecallMessage,
-    TOPIC_STOPWORDS,
     build_summary as build_memory_summary,
     build_topic_label,
     cosine_similarity as memory_cosine_similarity,
@@ -41,6 +38,7 @@ from ..analytics.memory_objects import (
     emotional_tone,
     find_duplicate,
     jaccard as memory_jaccard,
+    message_tone as memory_message_tone,
     score_confidence as score_memory_confidence,
     score_importance,
     score_recurrence,
@@ -128,10 +126,11 @@ RAW_TEXT_EXPORT_KEYS = {
     "transcript",
 }
 IDENTIFIER_EXPORT_KEYS = {"user_id", "participant_code", "owner_user_id", "participant_id"}
-# TOPIC_STOPWORDS / NEGATIVE_TONE_TERMS / PROTECTIVE_TONE_TERMS now live in
-# analytics/memory_objects.py (single source of truth, imported above) so the
-# conversation-memory-object scoring and the legacy tone/topic helpers below
-# can't drift apart.
+# TOPIC_STOPWORDS / NEGATIVE_TONE_TERMS / PROTECTIVE_TONE_TERMS live in
+# analytics/memory_objects.py and are no longer named here (#476): the tone and
+# topic helpers below used to apply those vocabularies themselves, against
+# their own copy of the tokeniser, and now delegate to the module that owns
+# both. One source of truth for the words *and* for what a word is.
 RECALL_RECURRENCE_LOOKBACK = int(os.getenv("SENTRA_RECALL_RECURRENCE_LOOKBACK", "200"))
 
 
@@ -176,6 +175,23 @@ def _normalize_snippet(value: Any, limit: int = 160) -> str:
 
 
 def _tokenize(value: Any) -> Set[str]:
+    """Graph-retrieval tokens. Still the whitespace split, deliberately (#476).
+
+    This has the same Japanese defect as the two helpers below, and it is not
+    fixed here. Its ten call sites are all graph retrieval — candidate
+    selection and the ranking in `_rank_nodes` / `_retrieve` — so changing what
+    a token is changes which evidence comes back and in what order. That is a
+    measurable change, and the instrument that would measure it is itself under
+    repair: #560 and #561 say the retrieval benchmark's tie-break and its decoy
+    dates make the reported numbers meaningless right now. Moving retrieval
+    onto the shared tokeniser before the benchmark can score it would be a
+    change nobody could evaluate.
+
+    So the scope here is the two helpers that feed
+    `_conversation_summary_from_messages`, where the output is a summary read
+    by a person rather than a ranking. Retrieval is its own issue, and it
+    should be opened against a working benchmark.
+    """
     normalized = _normalize_text(value)
     return {
         part
@@ -1402,18 +1418,23 @@ def _conversation_message_window(
 
 
 def _topic_tokens(text: str) -> List[str]:
-    return [
-        token for token in _tokenize(text)
-        if len(token) >= 3 and token not in TOPIC_STOPWORDS and not token.isdigit()
-    ]
+    """The conversation summary's topic stream. Delegates (#476).
+
+    This was a third copy of the whitespace split, with a `len(token) >= 3`
+    floor on top of it. The floor was written for ASCII and is wrong for
+    Japanese twice over: it drops every two-character word the tone
+    vocabularies are built from (友達, 不安, 相談, 安心), and it never fired
+    anyway, because a Japanese sentence arrived as one long token. The shared
+    tokeniser removes function words by part of speech, which is what the
+    floor was reaching for, so it goes with the copy. ASCII keeps the floor —
+    `memory_objects` applies it there.
+    """
+    return memory_topic_tokens(text)
 
 
 def _message_tone(text: str) -> Dict[str, int]:
-    tokens = set(_tokenize(text))
-    return {
-        "negative": len(tokens.intersection(NEGATIVE_TONE_TERMS)),
-        "protective": len(tokens.intersection(PROTECTIVE_TONE_TERMS)),
-    }
+    """Tone counts for the conversation summary. Delegates (#476)."""
+    return memory_message_tone(text)
 
 
 def _conversation_summary_from_messages(messages: List[ChatMessage]) -> Dict[str, Any]:
