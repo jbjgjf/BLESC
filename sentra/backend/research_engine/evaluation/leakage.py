@@ -132,14 +132,22 @@ def normalizer_was_fitted_on_train_only(
         }
     )
     matches = expected == normalizer.fit_input_hash
+    split_is_train = normalizer.fit_split == "train"
+    # The explanation branches on the same two conditions as `passed`, so a red
+    # check can never carry the green sentence (#550).
+    if not matches:
+        detail_ja = "normalizerのfit入力hashがtrain行と一致しない。heldoutが混ざった可能性がある。"
+    elif not split_is_train:
+        detail_ja = (
+            "normalizerのfit入力hashはtrain行と一致するが、"
+            f"fit_splitが「{normalizer.fit_split}」でtrainではない。"
+        )
+    else:
+        detail_ja = f"normalizerはtrainの{normalizer.n_rows_fitted}行だけでfitされている。"
     return LeakageCheck(
         name="normalizer_fit_on_train_only",
-        passed=matches and normalizer.fit_split == "train",
-        detail_ja=(
-            f"normalizerはtrainの{normalizer.n_rows_fitted}行だけでfitされている。"
-            if matches
-            else "normalizerのfit入力hashがtrain行と一致しない。heldoutが混ざった可能性がある。"
-        ),
+        passed=matches and split_is_train,
+        detail_ja=detail_ja,
         checked_items=normalizer.n_rows_fitted,
     )
 
