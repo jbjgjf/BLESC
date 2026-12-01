@@ -1,6 +1,7 @@
 import type { ExplanationPayload, GraphSnapshot, RecordId } from "@/api/models";
 import type { GraphMode, GraphViewerData, GraphViewerLink, GraphViewerNode, GraphNodeSelection } from "./graphTypes";
 import { t } from "@/lib/i18n";
+import { normalizeConceptLabel } from "@/lib/extraction";
 
 export const CATEGORY_COLORS: Record<string, string> = {
   State: "#c92a2a",
@@ -246,7 +247,8 @@ export function buildConceptGraphData(snapshots: GraphSnapshot[]): GraphViewerDa
     const nodeKeyMap = new Map<string, string>(); // node.id → concept key
 
     for (const node of safeArray(snapshot.nodes_json)) {
-      const conceptKey = `${node.category}:${node.label.toLowerCase().trim()}`;
+      // Key only: the vertex keeps the label as first written (`meta.label`).
+      const conceptKey = `${node.category}:${normalizeConceptLabel(node.label)}`;
       nodeKeyMap.set(node.id, conceptKey);
 
       const intensity = typeof node.intensity === "number" ? node.intensity : 0.5;
@@ -324,7 +326,7 @@ export function buildConceptGraphData(snapshots: GraphSnapshot[]): GraphViewerDa
   });
 
   const nodeByKey = new Map<string, GraphViewerNode>();
-  nodes.forEach((n) => nodeByKey.set(`${n.category}:${n.label.toLowerCase().trim()}`, n));
+  nodes.forEach((n) => nodeByKey.set(`${n.category}:${normalizeConceptLabel(n.label)}`, n));
 
   const links: GraphViewerLink[] = [];
   for (const [, meta] of edgeMap) {

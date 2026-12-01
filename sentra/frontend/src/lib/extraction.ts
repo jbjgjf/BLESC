@@ -42,6 +42,20 @@ export function sanitizeId(value: string, index: number): string {
 }
 
 /**
+ * The one rule for "same label, same thing": NFKC, then lower-case, then trim,
+ * then collapse runs of whitespace inside the label to a single space.
+ *
+ * NFKC first so that ｅｘａｍ and exam, or ﾃｽﾄ and テスト, are the same label.
+ * `canonicalNodeId` below and the 「くり返し」 view's concept key
+ * (`buildConceptGraphData`) both read this, so the two cannot drift apart
+ * (#536). The backend keeps its own Python copies of the same rule
+ * (`temporal/assemble.py`, `evaluation/extraction_gold.py`).
+ */
+export function normalizeConceptLabel(label: string): string {
+  return label.normalize("NFKC").toLowerCase().trim().replace(/\s+/g, " ");
+}
+
+/**
  * Stable, script-agnostic node identity derived from the label.
  *
  * `sanitizeId` strips every non-ASCII character, so a Japanese label reduced to
@@ -59,7 +73,7 @@ export function sanitizeId(value: string, index: number): string {
  * NFKC first so that ｅｘａｍ and exam, or ﾃｽﾄ and テスト, are the same node.
  */
 export function canonicalNodeId(label: string): string {
-  const normalised = label.normalize("NFKC").toLowerCase().trim().replace(/\s+/g, " ");
+  const normalised = normalizeConceptLabel(label);
   if (!normalised) return "";
   const asciiSlug = normalised.replace(/[^a-z0-9]+/g, "_").replace(/^_+|_+$/g, "");
   // Pure-ASCII labels keep the readable slug they already had, so English ids

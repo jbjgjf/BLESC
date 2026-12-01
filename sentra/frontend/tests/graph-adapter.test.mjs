@@ -222,6 +222,58 @@ describe("buildConceptGraphData merges days", () => {
   }
 });
 
+describe("buildConceptGraphData keys concepts by the shared label rule (#536)", () => {
+  const daySnapshot = (id, day, label) => ({
+    ...snapshot(id, day, []),
+    nodes_json: [{ id: "study", label, category: "Behavior", intensity: 0.5, confidence: 0.9 }],
+  });
+
+  it("counts half-width ﾃｽﾄ勉強 and full-width テスト勉強 on different days as one concept", () => {
+    const data = buildConceptGraphData([
+      daySnapshot(1, "2026-10-01", "ﾃｽﾄ勉強"),
+      daySnapshot(2, "2026-10-02", "テスト勉強"),
+    ]);
+
+    assert.equal(data.nodes.length, 1);
+    assert.equal(data.nodes[0].frequency, 2);
+    assert.deepEqual(data.nodes[0].allDays, ["2026-10-01", "2026-10-02"]);
+  });
+
+  it("keeps the label as first written; only the key is normalised", () => {
+    const data = buildConceptGraphData([
+      daySnapshot(1, "2026-10-01", "ﾃｽﾄ勉強"),
+      daySnapshot(2, "2026-10-02", "テスト勉強"),
+    ]);
+
+    assert.equal(data.nodes[0].label, "ﾃｽﾄ勉強");
+  });
+
+  it("collapses whitespace inside a label and full-width Latin, as extraction does", () => {
+    const data = buildConceptGraphData([
+      daySnapshot(1, "2026-10-01", "ＥＸＡＭ  prep"),
+      daySnapshot(2, "2026-10-02", "exam prep"),
+    ]);
+
+    assert.equal(data.nodes.length, 1);
+    assert.equal(data.nodes[0].frequency, 2);
+  });
+
+  it("still merges a recurring relation whose endpoints were written differently", () => {
+    const nodes = (study) => [
+      { id: "study", label: study, category: "Behavior", intensity: 0.5, confidence: 0.9 },
+      { id: "anxiety", label: "不安", category: "State", intensity: 0.8, confidence: 0.9 },
+    ];
+    const relations = [{ source_id: "study", target_id: "anxiety", type: "escalates", confidence: 0.8 }];
+    const data = buildConceptGraphData([
+      { ...snapshot(1, "2026-10-01", relations), nodes_json: nodes("ﾃｽﾄ勉強") },
+      { ...snapshot(2, "2026-10-02", relations), nodes_json: nodes("テスト勉強") },
+    ]);
+
+    assert.equal(data.links.length, 1);
+    assert.equal(data.links[0].frequency, 2);
+  });
+});
+
 describe("buildNodeSelection reads the relations a snapshot carries", () => {
   // `key_relations` and `changed_relations` are the extractor's own relation
   // dicts, passed through `build_graph_summary` and `build_temporal_graph_diff`
