@@ -108,6 +108,52 @@ def test_the_normalizer_check_goes_red_when_it_is_fitted_on_everything():
     assert "heldout" in check.detail_ja
 
 
+def test_the_normalizer_check_explains_a_red_caused_by_the_recorded_split():
+    """Hash matches the train rows but `fit_split` is not train: the verdict is
+    red, so the sentence must not be the one that says all is well (#550)."""
+
+    dataset = generate(GeneratorConfig(scenario="S1", seed=11, n_participants=12, n_days=20))
+    bundle = load_observations(dataset.bundle)
+    split = participant_split(bundle, dataset.truth.split_groups, seed=11)
+    train_rows = [
+        row for row in bundle.observations if split.assignment[row.participant_key] == "train"
+    ]
+
+    mislabelled = fit_normalizer(
+        train_rows,
+        feature_schema_id=bundle.manifest.feature_schema_id,
+        feature_names=bundle.manifest.feature_names,
+        fit_split="heldout",
+    )
+    check = leakage_checks.normalizer_was_fitted_on_train_only(
+        mislabelled, [row.event_id for row in train_rows]
+    )
+    assert check.passed is False
+    assert "だけでfitされている" not in check.detail_ja
+    assert "heldout" in check.detail_ja
+    assert "fit_split" in check.detail_ja
+
+
+def test_the_normalizer_check_stays_green_when_it_is_fitted_on_train():
+    dataset = generate(GeneratorConfig(scenario="S1", seed=11, n_participants=12, n_days=20))
+    bundle = load_observations(dataset.bundle)
+    split = participant_split(bundle, dataset.truth.split_groups, seed=11)
+    train_rows = [
+        row for row in bundle.observations if split.assignment[row.participant_key] == "train"
+    ]
+
+    normalizer = fit_normalizer(
+        train_rows,
+        feature_schema_id=bundle.manifest.feature_schema_id,
+        feature_names=bundle.manifest.feature_names,
+    )
+    check = leakage_checks.normalizer_was_fitted_on_train_only(
+        normalizer, [row.event_id for row in train_rows]
+    )
+    assert check.passed is True
+    assert check.detail_ja == f"normalizerはtrainの{len(train_rows)}行だけでfitされている。"
+
+
 def test_the_future_row_check_actually_runs_the_negative_case():
     dataset = generate(GeneratorConfig(scenario="S1", seed=11, n_participants=6, n_days=15))
     bundle = load_observations(dataset.bundle)
