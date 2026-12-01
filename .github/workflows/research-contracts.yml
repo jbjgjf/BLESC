@@ -107,6 +107,11 @@ jobs:
           node-version: "24"
       - name: Test the safety-dispatch report
         run: node --test scripts/ci/safety-dispatch-report.test.mjs
+      # One version per action across all workflows (#456): `dry-run-sql` was
+      # written alongside a Dependabot group bump and kept checkout@v4 /
+      # setup-node@v4 while every other job moved to v7.
+      - name: Check each action is pinned to one version
+        run: node --test scripts/ci/workflow-action-versions.test.mjs
 
   backend-research:
     name: Backend research contracts
@@ -321,12 +326,12 @@ jobs:
       # leaves seed rows behind and the RLS scripts assume a database that has
       # only migrations in it.
       - name: Checkout
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
 
       # The invitation script imports the application's own hashing module. It
       # has no dependencies beyond Node, so there is no `npm ci`.
       - name: Set up Node
-        uses: actions/setup-node@v4
+        uses: actions/setup-node@v7
         with:
           node-version: "24"
 
